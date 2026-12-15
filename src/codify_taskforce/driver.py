@@ -80,15 +80,23 @@ def key_for_hash(queue: dict, section_hash: str) -> str | None:
     含む項目は CLI の --keys（カンマ区切り）では渡せない。
     section_hash は16進文字列のみで区切り文字と衝突しないため、
     提示記録・回答反映ではこちらでも指定できるようにする。
+
+    セクション内容が変わっていないと、回答済み項目と同一 key・同一
+    hash の新規項目が並ぶことがある（queue-add の重複排除は pending
+    のみが対象）。その場合は pending 側を優先して引く。pending が
+    複数一致する場合と、pending が無く回答済み等が複数一致する
+    場合は、どちらを指すか決められないため従来どおり ValueError。
     """
     matches = [
-        item.get("key")
+        item
         for item in queue.get("items", [])
         if item.get("section_hash") == section_hash
     ]
-    if len(matches) > 1:
+    pending = [item for item in matches if item.get("status") == "pending"]
+    candidates = pending if pending else matches
+    if len(candidates) > 1:
         raise ValueError(f"section_hash が複数の項目と一致します: {section_hash!r}")
-    return matches[0] if matches else None
+    return candidates[0].get("key") if candidates else None
 
 
 def record_presented_by_hashes(queue: dict, hashes: list[str], date: str) -> int:

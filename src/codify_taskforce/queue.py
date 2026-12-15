@@ -167,9 +167,14 @@ def resolve(queue: dict, key: str, answer_kind: str | None = None) -> None:
     """指定 key の項目を answered にする（見つからなければ何もしない）。
 
     answer_kind を渡した場合はその項目へ記録する。
+    同一 key の回答済み項目と pending 項目が並ぶ場合（セクション内容
+    不変のまま再提示されたケース）は pending 側だけを対象にし、
+    回答済み側の記録（answer_kind 等）を書き換えない。pending が
+    無ければ従来どおり一致する項目すべてが対象。
     """
-    for item in queue.get("items", []):
-        if item.get("key") == key:
-            item["status"] = "answered"
-            if answer_kind is not None:
-                item["answer_kind"] = answer_kind
+    matches = [item for item in queue.get("items", []) if item.get("key") == key]
+    pending = [item for item in matches if item.get("status") == "pending"]
+    for item in pending if pending else matches:
+        item["status"] = "answered"
+        if answer_kind is not None:
+            item["answer_kind"] = answer_kind

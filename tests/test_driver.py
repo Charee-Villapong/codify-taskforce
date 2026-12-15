@@ -737,3 +737,145 @@ def test_queue_present_without_ids_or_hashes_exits_1(harness, simple_repo):
     result = harness.run_raw("queue-present", "--date", DAY_S)
     assert result.returncode == 1
     assert _queue_items(harness)[0]["last_presented"] is None
+
+
+# ----------------------------------------------------------------------
+# 10. 同一 key・同一 section_hash の重複（answered + pending）
+#
+# 不具合の仕様: セクション内容が変わっていないと section_hash が同じに
+# なり、回答済み項目と同一 key の新規項目が queue-add で作られる
+# （pending の重複排除は回答済みには効かないため、これは正規の経路）。
+# このとき hash 照合が status を見ずに「複数一致」で失敗し、提示記録も
+# 回答記録も付けられなかった（実例: 2026-12-15 stop-ai-slop-jp
+# 「B. 構造」）。照合は pending を優先し、回答済み側の記録
+# （answer_kind 等）は書き換えないこと。
+# ----------------------------------------------------------------------
+
+
+def _add_answered_then_pending_duplicate(harness, simple_repo):
+    """同一 key/hash の answered 項目と pending 項目を作る。
+
+    先行項目の answer_kind は "rejected" にしておき、後続の操作で
+    書き換わっていないことを検出できるようにする。
+    """
+    _driver_config(harness, simple_repo)
+    _add(harness, [_item("a", "2026-11-10T09:00:00")])
+    payload = _answer_hash(harness, "a" * 64, "rejected")
+    assert payload == {"ok": True, "applied": True}
+    payload = _add(
+        harness,
+        [_item("a", "2026-12-15T09:00:00", title="Same section, new question")],
+        name="driver-items-duplicate.json",
+    )
+    assert payload == {"added": 1, "skipped": 0}
+    items = _queue_items(harness)
+    assert [item["status"] for item in items] == ["answered", "pending"]
+    return items
+
+
+def test_driver_presented_by_hash_prefers_pending_duplicate(harness, simple_repo):
+    _add_answered_then_pending_duplicate(harness, simple_repo)
+    payload = _present_hashes(harness, ["a" * 64])
+    assert payload == {"ok": True, "updated": 1}
+    answered, pending = _queue_items(harness)
+    assert pending["last_presented"] == DAY_S
+    assert pending["presentation_count"] == 1
+    assert answered["last_presented"] is None
+    assert answered["answer_kind"] == "rejected"
+
+
+def test_driver_answer_by_hash_prefers_pending_duplicate(harness, simple_repo):
+    _add_answered_then_pending_duplicate(harness, simple_repo)
+    payload = _answer_hash(harness, "a" * 64, "approved")
+    assert payload == {"ok": True, "applied": True}
+    answered, pending = _queue_items(harness)
+    assert pending["status"] == "answered"
+    assert pending["answer_kind"] == "approved"
+    # 先行の回答済み項目の記録は書き換わらない。
+    assert answered["status"] == "answered"
+    assert answered["answer_kind"] == "rejected"
+
+
+def test_driver_answer_by_key_prefers_pending_duplicate(harness, simple_repo):
+    _add_answered_then_pending_duplicate(harness, simple_repo)
+    payload = _answer(harness, _key("a"), "approved")
+    assert payload == {"ok": True, "applied": True}
+    answered, pending = _queue_items(harness)
+    assert pending["status"] == "answered"
+    assert pending["answer_kind"] == "approved"
+    assert answered["answer_kind"] == "rejected"
+
+
+def test_queue_present_by_hashes_prefers_pending_duplicate(harness, simple_repo):
+    _add_answered_then_pending_duplicate(harness, simple_repo)
+    payload = harness.run_json("queue-present", "--date", DAY_S, "--hashes", "a" * 64)
+    assert payload == {"ok": True, "updated": 1}
+    answered, pending = _queue_items(harness)
+    assert pending["last_presented"] == DAY_S
+    assert answered["last_presented"] is None
+
+
+def test_queue_add_skips_when_pending_duplicate_exists(harness, simple_repo):
+    # answered + pending の重複がある状態でも、同一 key の追加は
+    # pending が既にあるため重複追加されない。
+    _add_answered_then_pending_duplicate(harness, simple_repo)
+    payload = _add(
+        harness,
+        [_item("a", "2026-12-16T09:00:00")],
+        name="driver-items-third.json",
+    )
+    assert payload == {"added": 0, "skipped": 1}
+    assert len(_queue_items(harness)) == 2
+
+
+def test_driver_answer_ambiguous_pending_hash_exits_1(harness, simple_repo):
+    # pending 同士で hash が重なる場合は従来どおり曖昧として失敗する。
+    _driver_config(harness, simple_repo)
+    _add(
+        harness,
+        [
+            _item("a", "2026-11-10T09:00:00", section_hash="f" * 64),
+            _item("b", "2026-11-10T10:00:00", section_hash="f" * 64),
+        ],
+    )
+    result = harness.run_raw(
+        "queue-driver-answer", "--hash", "f" * 64, "--answer-kind", "approved"
+    )
+    assert result.returncode == 1
+    for item in _queue_items(harness):
+        assert item["status"] == "pending"
+
+
+def test_driver_presented_by_keys_records_only_pending_duplicate(harness, simple_repo):
+    _add_answered_then_pending_duplicate(harness, simple_repo)
+    payload = _present(harness, [_key("a")])
+    assert payload == {"ok": True, "updated": 1}
+    answered, pending = _queue_items(harness)
+    assert pending["last_presented"] == DAY_S
+    assert answered["last_presented"] is None
+
+
+def test_queue_resolve_resolves_only_pending_duplicate(harness, simple_repo):
+    _add_answered_then_pending_duplicate(harness, simple_repo)
+    payload = harness.run_json("queue-resolve", "--key", _key("a"))
+    assert payload == {"ok": True}
+    answered, pending = _queue_items(harness)
+    assert pending["status"] == "answered"
+    assert answered["answer_kind"] == "rejected"
+
+
+def test_driver_answer_answered_only_item_keeps_legacy_overwrite(harness, simple_repo):
+    # pending が無く回答済みのみ一致する場合は従来挙動を維持する:
+    # 再回答で answer_kind が更新され applied=True。重複時の pending
+    # 優先とは別扱いであることを固定する（仕様解釈の明示）。
+    _driver_config(harness, simple_repo)
+    _add(harness, [_item("a", "2026-11-10T09:00:00")])
+    assert _answer_hash(harness, "a" * 64, "rejected") == {
+        "ok": True,
+        "applied": True,
+    }
+    payload = _answer_hash(harness, "a" * 64, "approved")
+    assert payload == {"ok": True, "applied": True}
+    item = _queue_items(harness)[0]
+    assert item["status"] == "answered"
+    assert item["answer_kind"] == "approved"
